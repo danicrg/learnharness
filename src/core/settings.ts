@@ -52,6 +52,9 @@ export const BACKGROUND_MODEL_ROLES = [
 	"visualMaker",
 	"extractor",
 	"auditor",
+	// Connect sessions' scout (docs/connect-mode-plan.md): finds and verifies
+	// connections between held cards.
+	"scout",
 	// Side questions (#16): listed here for the schema-level override only
 	// (agent.models.sideQuestion). The role itself runs in the foreground,
 	// despite the list's name.
@@ -330,6 +333,7 @@ export const ROLE_SLOT: Readonly<Record<ModelRole, ModelSlotName>> = {
 	demoBuilder: "cheap",
 	extractor: "cheap",
 	auditor: "cheap",
+	scout: "strong",
 	visualMaker: "vision",
 	pdfReader: "vision",
 	sideQuestion: "strong", // the conversation chain, like prober/teacher (resolveSideQuestionSpec)

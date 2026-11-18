@@ -56,6 +56,7 @@ export type ModelRole =
 	| "pdfReader"
 	| "extractor"
 	| "auditor"
+	| "scout"
 	| "sideQuestion";
 
 /**
@@ -98,6 +99,12 @@ export const RENDER_SETTINGS_FILE = path.join(/* turbopackIgnore: true */ PATHS.
  *  graph-family write creates it. positions.json is REBUILDABLE and rides
  *  along unversioned by design (owner ruling). */
 export const GRAPH_FORMAT_FILE = path.join(/* turbopackIgnore: true */ PATHS.graph, "format.json");
+
+/** Connect sessions (docs/connect-mode-plan.md): two graph-family ledgers
+ *  (rejected pairs, Connect touches) and the per-session scout buffers. */
+export const CONNECT_REJECTIONS_FILE = path.join(/* turbopackIgnore: true */ PATHS.graph, "connect-rejections.jsonl");
+export const CONNECT_TOUCHES_FILE = path.join(/* turbopackIgnore: true */ PATHS.graph, "connect-touches.jsonl");
+export const CONNECT_BUFFER_DIR = path.join(/* turbopackIgnore: true */ PATHS.data, "connect");
 
 /**
  * THE USER SETTINGS RECORD (settings-storage wave, 2026-09-19): one

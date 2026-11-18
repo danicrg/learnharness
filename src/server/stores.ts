@@ -8,6 +8,7 @@
 
 import { chatStore } from "../store/chats.ts";
 import { graphStore } from "../store/graph.ts";
+import { connectStore } from "../store/connect.ts";
 import { sourceOrganizationStore } from "../store/source-organization.ts";
 import { jobStore } from "../store/jobs.ts";
 import { settingsStore } from "../store/settings.ts";
@@ -19,6 +20,7 @@ import { configureWorkerRequestAdmission } from "../agent/worker-request-admissi
 export const stores = {
 	chatStore,
 	graphStore,
+	connectStore,
 	sourceOrganizationStore,
 	jobStore,
 	settingsStore,

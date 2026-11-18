@@ -162,6 +162,19 @@ export interface GraphStore {
 	}): void;
 }
 
+/** Connect sessions' storage (docs/connect-mode-plan.md): the rejected-pairs
+ *  and touches ledgers (append-only, graph family) and the per-session scout
+ *  buffer (atomic replace, outside the chat record). */
+export interface ConnectStore {
+	appendRejection(rejection: import("./contracts/connect.ts").ConnectRejection): void;
+	readRejections(): import("./contracts/connect.ts").ConnectRejection[];
+	appendTouch(touch: import("./contracts/connect.ts").ConnectTouch): void;
+	readTouches(): import("./contracts/connect.ts").ConnectTouch[];
+	readBuffer(chatId: string): import("./contracts/connect.ts").ConnectBuffer | null;
+	writeBuffer(buffer: import("./contracts/connect.ts").ConnectBuffer): void;
+	deleteBuffer(chatId: string): void;
+}
+
 /** Separate from graph ledgers and source identity, for future shared views. */
 export interface SourceOrganizationStore {
 	read(): import("./source-organization.ts").SourceOrganization;
