@@ -16,13 +16,14 @@ const {
 	SEED_RECENCY_FLOOR,
 	activeRejections,
 	candidatePool,
+	cardSetKey,
 	chainLinks,
 	connectionId,
+	derivedAlready,
 	degreeOf,
 	lastTouchedOf,
 	lexicalCandidates,
 	namesDigest,
-	pairKey,
 	practiceTargetsOf,
 	sampleSeed,
 	seedWeight,
@@ -134,31 +135,56 @@ describe("candidates", () => {
 });
 
 describe("validation", () => {
+	// Seed n_cov (src_bio). Pool: the fermentation cards. Held: the other src_bio cards.
 	const ctx = (over: Partial<Parameters<typeof validateConnection>[1]> = {}) => ({
-		graph, seedId: "n_cov", poolIds: new Set(["n_be", "n_ox", "n_atp"]), rejected: new Set<string>(), taken: new Set<string>(), ...over,
+		graph, seedId: "n_cov",
+		poolIds: new Set(["n_be", "n_ox", "n_atp"]),
+		heldIds: new Set(["n_en", "n_pol"]),
+		readIds: new Set(["n_be", "n_ox", "n_atp", "n_en", "n_pol"]),
+		rejected: new Set<string>(), taken: new Set<string>(), ...over,
 	});
-	const base = { kind: "premise" as const, otherId: "n_be", newPropositions: [{ name: "Bonded state is lower", statement: "Bonded atoms are lower in energy than separate atoms." }], sketch: ["step"], whyItHolds: "because" };
+	const fact = { name: "Bond formation", statement: "Bonded atoms are lower in energy than separate atoms." };
+	const premise = { kind: "chain" as const, premiseIds: ["n_cov"], conclusionId: "n_be", newPropositions: [fact], sketch: ["step"], whyItHolds: "because" };
+	const root = { kind: "root" as const, otherId: "n_atp", newPropositions: [fact], sketch: ["step"], whyItHolds: "because" };
 
-	it("accepts a well-formed connection", () => {
-		assert.equal(validateConnection(base, ctx()), null);
+	it("accepts a chain with the seed as a premise or as the conclusion, and a root", () => {
+		assert.equal(validateConnection(premise, ctx()), null);
+		assert.equal(validateConnection({ ...premise, premiseIds: ["n_atp"], conclusionId: "n_cov" }, ctx()), null);
+		assert.equal(validateConnection(root, ctx()), null);
 	});
 
-	it("enforces the new-proposition count per kind", () => {
-		assert.match(validateConnection({ ...base, kind: "direct" }, ctx()) ?? "", /exactly 0/);
-		assert.match(validateConnection({ ...base, newPropositions: [] }, ctx()) ?? "", /exactly 1/);
-		const three = [base.newPropositions[0]!, base.newPropositions[0]!, base.newPropositions[0]!];
-		assert.match(validateConnection({ ...base, kind: "root", newPropositions: three }, ctx()) ?? "", /1 to 2/);
-		assert.equal(validateConnection({ ...base, kind: "root" }, ctx()), null);
+	it("accepts held cards from the seed's own source as extra premises", () => {
+		assert.equal(validateConnection({ ...premise, premiseIds: ["n_cov", "n_en"], newPropositions: [] }, ctx()), null);
+		assert.equal(validateConnection({ ...premise, premiseIds: ["n_en", "n_ox", "n_cov"] }, ctx()), null);
 	});
 
-	it("refuses unknown cards, the seed, own-cluster cards, rejected, taken and already-chained pairs", () => {
-		assert.match(validateConnection({ ...base, otherId: "n_nope" }, ctx()) ?? "", /not a card id/);
-		assert.match(validateConnection({ ...base, otherId: "n_cov" }, ctx()) ?? "", /other than the seed/);
-		assert.match(validateConnection({ ...base, otherId: "n_pol" }, ctx()) ?? "", /not among the candidate/);
-		assert.match(validateConnection(base, ctx({ rejected: new Set([pairKey("n_be", "n_cov")]) })) ?? "", /rejected/);
-		assert.match(validateConnection(base, ctx({ taken: new Set([pairKey("n_cov", "n_be")]) })) ?? "", /already in this session/);
-		const linked = { ...graph, chains: [...graph.chains, chain("arg_x", ["n_cov"], "n_be")] };
-		assert.match(validateConnection(base, ctx({ graph: linked })) ?? "", /already links/);
+	it("needs a card from another source in every chain", () => {
+		assert.match(validateConnection({ ...premise, premiseIds: ["n_cov", "n_en"], conclusionId: "n_pol" }, ctx()) ?? "", /another source|outside the seed's own source/);
+		assert.match(validateConnection({ ...root, otherId: "n_en" }, ctx()) ?? "", /outside the seed's own source/);
+	});
+
+	it("enforces the shape: seed included, 1 to 3 held premises, counts of new propositions", () => {
+		assert.match(validateConnection({ ...premise, premiseIds: ["n_ox"], conclusionId: "n_be" }, ctx()) ?? "", /seed must be a premise or the conclusion/);
+		assert.match(validateConnection({ ...premise, premiseIds: [] }, ctx()) ?? "", /1 to 3 held premises/);
+		assert.match(validateConnection({ ...premise, premiseIds: ["n_cov", "n_en", "n_pol", "n_ox"], conclusionId: "n_atp" }, ctx()) ?? "", /1 to 3 held premises, got 4/);
+		assert.match(validateConnection({ ...premise, premiseIds: ["n_cov", "n_cov"] }, ctx()) ?? "", /listed twice/);
+		assert.match(validateConnection({ ...premise, premiseIds: ["n_cov", "n_be"] }, ctx()) ?? "", /also be a premise/);
+		assert.match(validateConnection({ ...premise, newPropositions: [fact, fact] }, ctx()) ?? "", /at most 1 new proposition/);
+		assert.match(validateConnection({ ...root, newPropositions: [] }, ctx()) ?? "", /1 to 2 new propositions/);
+		assert.match(validateConnection({ ...root, newPropositions: [fact, fact, fact] }, ctx()) ?? "", /1 to 2 new propositions/);
+		const { conclusionId: _c, ...noConclusion } = premise;
+		assert.match(validateConnection(noConclusion, ctx()) ?? "", /needs conclusionId/);
+	});
+
+	it("refuses unknown, unread, rejected, taken and already-derived cards", () => {
+		assert.match(validateConnection({ ...premise, conclusionId: "n_nope" }, ctx()) ?? "", /not a card id/);
+		assert.match(validateConnection(premise, ctx({ readIds: new Set() })) ?? "", /read "n_be" with get_statements/);
+		assert.match(validateConnection(premise, ctx({ rejected: new Set([cardSetKey(["n_be", "n_cov"])]) })) ?? "", /rejected/);
+		assert.match(validateConnection(premise, ctx({ taken: new Set([cardSetKey(["n_cov", "n_be"])]) })) ?? "", /already in this session/);
+		const derived = { ...graph, chains: [...graph.chains, chain("arg_x", ["n_cov"], "n_be")] };
+		assert.match(validateConnection(premise, ctx({ graph: derived })) ?? "", /exactly these premises/);
+		assert.equal(validateConnection({ ...premise, premiseIds: ["n_cov", "n_en"] }, ctx({ graph: derived })), null, "an added premise is a new route");
+		assert.match(validateConnection({ ...root, otherId: "n_be" }, ctx({ graph: derived })) ?? "", /already links/);
 	});
 
 	it("detects direct chain links in either direction only", () => {
@@ -167,20 +193,36 @@ describe("validation", () => {
 		assert.ok(!chainLinks(graph, "n_ox", "n_atp"), "siblings of one premise are not linked");
 	});
 
-	it("builds a stored connection with a stable, order-free id", () => {
-		const c = toConnection({ ...base, sketch: [" a "] }, "n_cov", "2026-11-17T00:00:00.000Z");
-		assert.equal(c.id, connectionId("premise", "n_be", "n_cov"));
-		assert.deepEqual(c.endpointIds, ["n_cov", "n_be"]);
-		assert.deepEqual(c.sketch, ["a"]);
-		assert.notEqual(connectionId("direct", "n_be", "n_cov"), c.id, "the kind is part of the id");
+	it("treats a route as already derived only for exactly the stored premises", () => {
+		assert.ok(derivedAlready(graph, ["n_be"], "n_ox"));
+		assert.ok(derivedAlready(graph, ["n_be", "n_be"], "n_ox"), "duplicates do not change the set");
+		assert.ok(!derivedAlready(graph, ["n_be", "n_cov"], "n_ox"), "adding a card is a new route");
+		assert.ok(!derivedAlready(graph, ["n_cov"], "n_ox"));
+		assert.ok(!derivedAlready(graph, ["n_be"], "n_cov"));
 	});
 
-	it("keeps only rejections whose cards still exist", () => {
+	it("builds a stored connection with the derived kind and a stable, order-free id", () => {
+		const c = toConnection({ ...premise, premiseIds: ["n_en", "n_cov"], sketch: [" a "] }, "n_cov", "2026-11-17T00:00:00.000Z");
+		assert.equal(c.kind, "premise");
+		assert.deepEqual(c.cardIds, ["n_cov", "n_en", "n_be"], "seed first, then the other premises, then the conclusion");
+		assert.deepEqual(c.premiseIds, ["n_en", "n_cov"]);
+		assert.equal(c.conclusionId, "n_be");
+		assert.equal(c.id, connectionId("premise", ["n_be", "n_en", "n_cov"], "n_be"));
+		assert.deepEqual(c.sketch, ["a"]);
+		assert.equal(toConnection({ ...premise, newPropositions: [] }, "n_cov", "t").kind, "direct");
+		const r = toConnection(root, "n_cov", "t");
+		assert.equal(r.kind, "root");
+		assert.deepEqual(r.cardIds, ["n_cov", "n_atp"]);
+		assert.equal(r.conclusionId, null);
+		assert.notEqual(connectionId("direct", ["n_be", "n_cov"], "n_be"), connectionId("premise", ["n_be", "n_cov"], "n_be"), "the kind is part of the id");
+	});
+
+	it("keeps only rejections whose cards all still exist", () => {
 		const keys = activeRejections([
-			{ pair: ["n_be", "n_cov"], kind: "direct", reason: "skipped", at: "t" },
-			{ pair: ["n_cov", "n_gone"], kind: "direct", reason: "skipped", at: "t" },
+			{ cardIds: ["n_be", "n_cov"], kind: "direct", reason: "skipped", at: "t" },
+			{ cardIds: ["n_cov", "n_en", "n_gone"], kind: "premise", reason: "skipped", at: "t" },
 		], new Set(nodes.map((n) => n.id)));
-		assert.deepEqual([...keys], [pairKey("n_cov", "n_be")]);
+		assert.deepEqual([...keys], [cardSetKey(["n_cov", "n_be"])]);
 	});
 });
 
@@ -197,10 +239,10 @@ describe("practice targets", () => {
 
 describe("connect store", () => {
 	it("appends and reads rejections and touches, skipping corrupt lines, and stamps the graph format", () => {
-		connectStore.appendRejection({ pair: ["a", "b"], kind: "direct", reason: "skipped", at: "t1", chatId: "chat_1" });
-		fs.appendFileSync(CONNECT_REJECTIONS_FILE, "{not json\n{\"pair\":[\"x\"]}\n");
-		connectStore.appendRejection({ pair: ["c", "d"], kind: "root", reason: "teacher-rejected", at: "t2" });
-		assert.deepEqual(connectStore.readRejections().map((r) => r.pair), [["a", "b"], ["c", "d"]]);
+		connectStore.appendRejection({ cardIds: ["a", "b"], kind: "direct", reason: "skipped", at: "t1", chatId: "chat_1" });
+		fs.appendFileSync(CONNECT_REJECTIONS_FILE, "{not json\n{\"cardIds\":[]}\n");
+		connectStore.appendRejection({ cardIds: ["c", "d", "e"], kind: "premise", reason: "teacher-rejected", at: "t2" });
+		assert.deepEqual(connectStore.readRejections().map((r) => r.cardIds), [["a", "b"], ["c", "d", "e"]]);
 		connectStore.appendTouch({ nodeIds: ["a", "b"], chatId: "chat_1", at: "t3" });
 		assert.equal(connectStore.readTouches().length, 1);
 		assert.ok(fs.existsSync(GRAPH_FORMAT_FILE));
@@ -208,11 +250,12 @@ describe("connect store", () => {
 
 	it("round-trips a buffer atomically and refuses unsafe chat ids", () => {
 		assert.equal(connectStore.readBuffer("chat_1"), null);
-		const c = toConnection({ kind: "direct", otherId: "b", newPropositions: [], sketch: ["s"], whyItHolds: "w" }, "a", "t");
-		connectStore.writeBuffer({ version: 1, chatId: "chat_1", pending: [c], posed: [{ id: "conn_x", pair: ["a", "z"] }], skipped: [] });
+		const c = toConnection({ kind: "chain", premiseIds: ["a"], conclusionId: "b", newPropositions: [], sketch: ["s"], whyItHolds: "w" }, "a", "t");
+		connectStore.writeBuffer({ version: 1, chatId: "chat_1", pending: [c], posed: [{ id: "conn_x", cardIds: ["a", "y", "z"] }], skipped: [] });
 		const back = connectStore.readBuffer("chat_1");
 		assert.equal(back?.pending[0]?.id, c.id);
-		assert.deepEqual(back?.posed, [{ id: "conn_x", pair: ["a", "z"] }]);
+		assert.deepEqual(back?.posed, [{ id: "conn_x", cardIds: ["a", "y", "z"] }]);
+		assert.deepEqual(back?.pending[0]?.cardIds, ["a", "b"]);
 		assert.throws(() => connectStore.readBuffer("../evil"), /Invalid chat id/);
 		connectStore.deleteBuffer("chat_1");
 		assert.equal(connectStore.readBuffer("chat_1"), null);

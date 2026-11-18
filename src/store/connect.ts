@@ -2,13 +2,13 @@
  * Connect sessions' filesystem adapter (docs/connect-mode-plan.md, "Record and
  * storage"):
  *
- *   graph/connect-rejections.jsonl  pairs the scout must never offer again
- *   graph/connect-touches.jsonl     endpoints a Connect session completed
+ *   graph/connect-rejections.jsonl  card sets the scout must never offer again
+ *   graph/connect-touches.jsonl     cards of connections a Connect session completed
  *   connect/<chatId>.json           the per-session scout buffer
  *
  * The two ledgers join the graph-family format guard: reads refuse a newer
  * stamp, the first write stamps lazily. Both are append-only; readers skip
- * corrupt lines and the scout drops pairs whose cards no longer exist. The
+ * corrupt lines and the scout drops sets whose cards no longer exist. The
  * buffer holds the answers, so it lives outside the chat record and is
  * replaced atomically.
  */
@@ -31,7 +31,7 @@ const isString = (v: unknown): v is string => typeof v === "string";
 const isStringArray = (v: unknown): v is string[] => Array.isArray(v) && v.every(isString);
 
 const isRejection = (v: unknown): v is ConnectRejection =>
-	isRecord(v) && Array.isArray(v.pair) && v.pair.length === 2 && v.pair.every(isString) &&
+	isRecord(v) && isStringArray(v.cardIds) && v.cardIds.length > 0 &&
 	isString(v.kind) && KINDS.has(v.kind) &&
 	(v.reason === "skipped" || v.reason === "teacher-rejected") && isString(v.at) &&
 	(v.chatId === undefined || isString(v.chatId));
@@ -40,11 +40,12 @@ const isTouch = (v: unknown): v is ConnectTouch =>
 	isRecord(v) && isStringArray(v.nodeIds) && isString(v.chatId) && isString(v.at);
 
 const isRef = (v: unknown): v is ConnectionRef =>
-	isRecord(v) && isString(v.id) && Array.isArray(v.pair) && v.pair.length === 2 && v.pair.every(isString);
+	isRecord(v) && isString(v.id) && isStringArray(v.cardIds) && v.cardIds.length > 0;
 
 const isConnection = (v: unknown): v is Connection =>
 	isRecord(v) && isString(v.id) && isString(v.kind) && KINDS.has(v.kind) &&
-	Array.isArray(v.endpointIds) && v.endpointIds.length === 2 && v.endpointIds.every(isString) &&
+	isStringArray(v.cardIds) && v.cardIds.length > 0 && isStringArray(v.premiseIds) &&
+	(v.conclusionId === null || isString(v.conclusionId)) &&
 	Array.isArray(v.newPropositions) && v.newPropositions.every((p) => isRecord(p) && isString(p.name) && isString(p.statement)) &&
 	isStringArray(v.sketch) && isString(v.whyItHolds) && isString(v.seedId) && isString(v.foundAt);
 

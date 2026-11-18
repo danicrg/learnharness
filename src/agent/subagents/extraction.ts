@@ -144,19 +144,27 @@ function proseView(
 
 // ─── the extractor ──────────────────────────────────────────────────────────
 
+/** The proposition name convention, shared with the Connect scout's new
+ *  propositions (owner, 2026-11-18). The extractor appends its own tail. */
+export const PROPOSITION_NAME_CONVENTION =
+	"A very short label — established terminology, the term the discipline itself uses, a glossary " +
+	"headword a textbook would print ('Will to power', 'Divine command theory'). Not a sentence";
+
+/** The proposition statement description, shared with the Connect scout. */
+export const PROPOSITION_STATEMENT_DESCRIPTION =
+	"One true, self-contained, world-facing core idea at full precision. Never about the " +
+	'learner, the teacher, or the reading: not "the learner understands X" but "X". A misconception ' +
+	"enters as its TRUE correction.";
+
 const propositionProps = {
 	id: Type.String({ description: 'Local id: "p1", "p2", … — referenced by chains in this call.' }),
 	name: Type.String({
 		description:
-			"A very short label — established terminology, the term the discipline itself uses, a glossary " +
-			"headword a textbook would print ('Will to power', 'Divine command theory'). Not a sentence, " +
-			"needn't be unique or self-contained: this becomes the node's global label in the graph.",
+			PROPOSITION_NAME_CONVENTION +
+			", needn't be unique or self-contained: this becomes the node's global label in the graph.",
 	}),
 	statement: Type.String({
-		description:
-			"One true, self-contained, world-facing core idea at full precision. Never about the " +
-			'learner, the teacher, or the reading: not "the learner understands X" but "X". A misconception ' +
-			"enters as its TRUE correction.",
+		description: PROPOSITION_STATEMENT_DESCRIPTION,
 	}),
 	aliases: Type.Optional(
 		Type.Array(Type.String(), {

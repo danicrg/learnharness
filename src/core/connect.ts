@@ -207,23 +207,24 @@ export function namesDigest(
 	return { lines: kept.map((n) => `${n.id} | ${n.name.replace(/\s+/g, " ")}`), omitted: pool.length - kept.length };
 }
 
-// ── pairs, rejections, validation ──
+// ── card sets, rejections, validation ──
 
-/** The unordered pair key for two endpoint ids. */
-export function pairOf(a: string, b: string): [string, string] {
-	return a <= b ? [a, b] : [b, a];
+/** A connection's card ids, deduplicated and sorted: the ledger and buffer
+ *  shape. */
+export function sortedCards(ids: readonly string[]): string[] {
+	return [...new Set(ids)].sort();
 }
 
-export function pairKey(a: string, b: string): string {
-	const [x, y] = pairOf(a, b);
-	return `${x}|${y}`;
+/** The key for a connection's card set (order-free). */
+export function cardSetKey(ids: readonly string[]): string {
+	return sortedCards(ids).join("|");
 }
 
-/** Rejections whose cards both still exist (readers drop stale pairs). */
+/** Rejections whose cards all still exist (readers drop stale sets). */
 export function activeRejections(rejections: readonly ConnectRejection[], nodeIds: ReadonlySet<string>): Set<string> {
 	const keys = new Set<string>();
 	for (const r of rejections) {
-		if (nodeIds.has(r.pair[0]) && nodeIds.has(r.pair[1])) keys.add(pairKey(r.pair[0], r.pair[1]));
+		if (r.cardIds.length > 0 && r.cardIds.every((id) => nodeIds.has(id))) keys.add(cardSetKey(r.cardIds));
 	}
 	return keys;
 }
@@ -233,6 +234,14 @@ export function activeRejections(rejections: readonly ConnectRejection[], nodeId
 export function chainLinks(graph: DerivedGraph, a: string, b: string): boolean {
 	return graph.chains.some((c) =>
 		(c.conclusion === b && c.premises.includes(a)) || (c.conclusion === a && c.premises.includes(b)));
+}
+
+/** True when a stored chain already derives `conclusionId` from exactly the
+ *  premises `premiseIds` (owner, 2026-11-18): the graph already holds that
+ *  route. A chain that adds a card the stored chain never used is a new route. */
+export function derivedAlready(graph: DerivedGraph, premiseIds: readonly string[], conclusionId: string): boolean {
+	const key = cardSetKey(premiseIds);
+	return graph.chains.some((c) => c.conclusion === conclusionId && c.premises.length > 0 && cardSetKey(c.premises) === key);
 }
 
 /** FNV-1a, for deterministic connection ids without a crypto import. */
@@ -245,14 +254,24 @@ function fnv1a(text: string): string {
 	return h.toString(16).padStart(8, "0");
 }
 
-export function connectionId(kind: ConnectionKind, a: string, b: string): string {
-	return `conn_${fnv1a(`${kind}:${pairKey(a, b)}`)}`;
+export function connectionId(kind: ConnectionKind, cardIds: readonly string[], conclusionId: string | null): string {
+	return `conn_${fnv1a(`${kind}:${conclusionId ?? "-"}:${cardSetKey(cardIds)}`)}`;
 }
+
+/** Held premises a chain may use (chain shape, owner 2026-11-18). */
+export const MAX_HELD_PREMISES = 3;
+/** New propositions a chain may add. A root adds 1 to MAX_NEW_PROPOSITIONS. */
+export const MAX_CHAIN_NEW_PROPOSITIONS = 1;
 
 /** What the scout model submits for one connection (the wire shape). */
 export interface ConnectionSubmission {
-	kind: ConnectionKind;
-	otherId: string;
+	kind: "chain" | "root";
+	/** chain: the held premises (1 to MAX_HELD_PREMISES). */
+	premiseIds?: string[];
+	/** chain: the held card the premises entail. */
+	conclusionId?: string;
+	/** root: the other card that follows, with the seed, from the new propositions. */
+	otherId?: string;
 	newPropositions: ConnectNewProposition[];
 	sketch: string[];
 	whyItHolds: string;
@@ -261,47 +280,90 @@ export interface ConnectionSubmission {
 export interface ValidationContext {
 	graph: DerivedGraph;
 	seedId: string;
-	/** Ids the other endpoint may come from (the candidate pool). */
+	/** Cards from outside the seed's own source the scout may use (the candidate pool). */
 	poolIds: ReadonlySet<string>;
-	/** Active rejected pair keys. */
+	/** Cards from the seed's own source the scout may use as extra premises. */
+	heldIds: ReadonlySet<string>;
+	/** Cards whose full statement the scout has seen (read before connect). */
+	readIds: ReadonlySet<string>;
+	/** Active rejected card-set keys. */
 	rejected: ReadonlySet<string>;
-	/** Pair keys already pending, posed or skipped in this session. */
+	/** Card-set keys already pending, posed or skipped in this session. */
 	taken: ReadonlySet<string>;
 }
 
-const NEW_PROPOSITION_COUNT: Record<ConnectionKind, [number, number]> = {
-	direct: [0, 0],
-	premise: [1, 1],
-	root: [1, MAX_NEW_PROPOSITIONS],
-};
+/** The held cards, premises and conclusion a submission names. */
+export function submissionCards(s: ConnectionSubmission, seedId: string): { cardIds: string[]; premiseIds: string[]; conclusionId: string | null } {
+	if (s.kind === "root") {
+		return { cardIds: [seedId, ...(s.otherId ? [s.otherId] : [])], premiseIds: [], conclusionId: null };
+	}
+	const premiseIds = s.premiseIds ?? [];
+	const conclusionId = s.conclusionId ?? null;
+	const cardIds = [seedId, ...premiseIds.filter((id) => id !== seedId), ...(conclusionId && conclusionId !== seedId ? [conclusionId] : [])];
+	return { cardIds: [...new Set(cardIds)], premiseIds, conclusionId };
+}
+
+/** The kind the teacher sees: derived from the new-proposition count for a
+ *  chain (owner, 2026-11-18). */
+export function connectionKind(s: Pick<ConnectionSubmission, "kind" | "newPropositions">): ConnectionKind {
+	if (s.kind === "root") return "root";
+	return s.newPropositions.length === 0 ? "direct" : "premise";
+}
+
+function cardProblem(id: string, ctx: ValidationContext, ids: ReadonlySet<string>): string | null {
+	if (!ids.has(id)) return `"${id}" is not a card id in the graph`;
+	if (id === ctx.seedId) return null;
+	if (!ctx.poolIds.has(id) && !ctx.heldIds.has(id)) return `"${id}" is not a card you may use (outside the target group)`;
+	if (!ctx.readIds.has(id)) return `read "${id}" with get_statements before using it`;
+	return null;
+}
 
 /** Validate one submission; a problem string goes back to the model. */
 export function validateConnection(s: ConnectionSubmission, ctx: ValidationContext): string | null {
 	const ids = new Set(ctx.graph.nodes.map((n) => n.id));
-	if (!ids.has(s.otherId)) return `"${s.otherId}" is not a card id in the graph`;
-	if (s.otherId === ctx.seedId) return "a connection needs a card other than the seed";
-	if (!ctx.poolIds.has(s.otherId)) return `"${s.otherId}" is not among the candidate cards you may connect to (it is in the seed's own cluster or outside the target group)`;
-	const [min, max] = NEW_PROPOSITION_COUNT[s.kind];
 	const n = s.newPropositions.length;
-	if (n < min || n > max) {
-		return `a ${s.kind} connection needs ${min === max ? `exactly ${min}` : `${min} to ${max}`} new proposition${max === 1 ? "" : "s"}, got ${n}`;
+	if (s.kind === "root") {
+		if (!s.otherId) return "a root needs otherId";
+		if (s.otherId === ctx.seedId) return "a root needs a card other than the seed";
+		const problem = cardProblem(s.otherId, ctx, ids);
+		if (problem) return problem;
+		if (!ctx.poolIds.has(s.otherId)) return `a root's other card must come from outside the seed's own source; "${s.otherId}" does not`;
+		if (n < 1 || n > MAX_NEW_PROPOSITIONS) return `a root needs 1 to ${MAX_NEW_PROPOSITIONS} new propositions, got ${n}`;
+		if (chainLinks(ctx.graph, ctx.seedId, s.otherId)) return `a chain already links the seed and "${s.otherId}"; that connection is already in the graph`;
+	} else {
+		const premiseIds = s.premiseIds ?? [];
+		if (!s.conclusionId) return "a chain needs conclusionId";
+		if (premiseIds.length < 1 || premiseIds.length > MAX_HELD_PREMISES) return `a chain needs 1 to ${MAX_HELD_PREMISES} held premises, got ${premiseIds.length}`;
+		if (new Set(premiseIds).size !== premiseIds.length) return "a premise is listed twice";
+		if (premiseIds.includes(s.conclusionId)) return "the conclusion cannot also be a premise";
+		if (!premiseIds.includes(ctx.seedId) && s.conclusionId !== ctx.seedId) return "the seed must be a premise or the conclusion";
+		for (const id of [...premiseIds, s.conclusionId]) {
+			const problem = cardProblem(id, ctx, ids);
+			if (problem) return problem;
+		}
+		if (![...premiseIds, s.conclusionId].some((id) => ctx.poolIds.has(id))) return "at least one card in the chain must come from outside the seed's own source";
+		if (n > MAX_CHAIN_NEW_PROPOSITIONS) return `a chain adds at most ${MAX_CHAIN_NEW_PROPOSITIONS} new proposition, got ${n}`;
+		if (derivedAlready(ctx.graph, premiseIds, s.conclusionId)) return "the graph already has a chain from exactly these premises to that conclusion";
 	}
 	if (s.newPropositions.some((p) => p.name.trim() === "" || p.statement.trim() === "")) return "every new proposition needs a name and a statement";
 	if (s.sketch.length === 0 || s.sketch.some((step) => step.trim() === "")) return "the sketch needs at least one non-empty step";
 	if (s.whyItHolds.trim() === "") return "whyItHolds is empty";
-	const key = pairKey(ctx.seedId, s.otherId);
-	if (ctx.rejected.has(key)) return `the pair with "${s.otherId}" was rejected before; do not offer it`;
-	if (ctx.taken.has(key)) return `the pair with "${s.otherId}" is already in this session`;
-	if (chainLinks(ctx.graph, ctx.seedId, s.otherId)) return `a chain already links the seed and "${s.otherId}"; that connection is already in the graph`;
+	const key = cardSetKey(submissionCards(s, ctx.seedId).cardIds);
+	if (ctx.rejected.has(key)) return "this set of cards was rejected before; do not offer it";
+	if (ctx.taken.has(key)) return "this set of cards is already in this session";
 	return null;
 }
 
 /** Turn a validated submission into the stored Connection. */
 export function toConnection(s: ConnectionSubmission, seedId: string, foundAt: string): Connection {
+	const kind = connectionKind(s);
+	const { cardIds, premiseIds, conclusionId } = submissionCards(s, seedId);
 	return {
-		id: connectionId(s.kind, seedId, s.otherId),
-		kind: s.kind,
-		endpointIds: [seedId, s.otherId],
+		id: connectionId(kind, cardIds, conclusionId),
+		kind,
+		cardIds,
+		premiseIds,
+		conclusionId,
 		newPropositions: s.newPropositions.map((p) => ({ name: p.name.trim(), statement: p.statement.trim() })),
 		sketch: s.sketch.map((step) => step.trim()),
 		whyItHolds: s.whyItHolds.trim(),

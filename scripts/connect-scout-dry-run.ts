@@ -1,13 +1,20 @@
 /**
  * Connect scout dry run (docs/connect-mode-plan.md, Phase 1 quality gate):
  * runs the real scout against a COPY of a LearnHarness data directory and
- * prints the connections it finds, per-seed outcomes and token usage. Nothing
- * is written: the Connect ledgers and buffer live in memory for the run.
+ * prints the connections it finds, per-seed outcomes and token usage. The
+ * Connect ledgers and buffer live in memory for the run. Importing the server
+ * stores still runs their startup housekeeping against the COPY (legacy
+ * ledger cleanup, custom-endpoint registration), so the copy must live under
+ * a temporary directory.
  *
- *   cp -Rp "<profile>/data" /tmp/lh-connect-dry/data
+ *   cp -Rp "<profile>/data" /tmp/lh-connect-dry/data   (must be under a temp dir)
  *   npx tsx scripts/connect-scout-dry-run.ts --data /tmp/lh-connect-dry/data \
  *     [--count 10] [--max-seeds 40] [--seed-source "Biochemistry"] [--target-source "fermentation"] \
- *     [--rng 7] [--out report.md]
+ *     [--rng 7] [--out report.md] [--seed-names "Card A;Card B"] [--trace trace.md]
+ *
+ * --seed-names limits seeds to cards with exactly those names. --trace writes
+ * every scout model call: what came back to the model (tool results, so
+ * validation refusals) and what it answered (thinking, text, tool calls).
  *
  * Models come from the copy's settings.json (the `scout` role: its override,
  * else the Strong slot). With LH_NATIVE_PROVIDER_CONFIG set, native provider
@@ -15,6 +22,7 @@
  * require them.
  */
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 
 function arg(name: string): string | undefined {
@@ -28,8 +36,9 @@ if (!dataDir) {
 	process.exit(2);
 }
 const resolvedData = path.resolve(dataDir);
-if (resolvedData.includes(`${path.sep}Application Support${path.sep}`) || resolvedData.includes(`${path.sep}AppData${path.sep}`)) {
-	console.error("Refusing to run against a live app profile. Copy the data directory first.");
+const tempRoots = [os.tmpdir(), "/tmp"].map((dir) => fs.realpathSync(dir) + path.sep);
+if (!tempRoots.some((root) => fs.realpathSync(resolvedData).startsWith(root))) {
+	console.error(`Refusing to run outside a temporary directory (${tempRoots.join(" or ")}). Copy the data directory there first.`);
 	process.exit(2);
 }
 if (!fs.existsSync(path.join(resolvedData, "graph"))) {
@@ -92,6 +101,54 @@ function mulberry32(seed: number): () => number {
 	};
 }
 
+// ── --seed-names and --trace (diagnostics) ──
+
+function seedIdsFor(scoped: string[] | undefined): string[] | undefined {
+	const names = arg("seed-names")?.split(";").map((n) => n.trim()).filter(Boolean);
+	if (!names) return scoped;
+	const allowed = scoped ? new Set(scoped) : undefined;
+	const ids = graph.nodes.filter((n) => names.includes(n.name) && (!allowed || allowed.has(n.id))).map((n) => n.id);
+	const missing = names.filter((name) => !graph.nodes.some((n) => n.name === name && ids.includes(n.id)));
+	if (missing.length > 0) {
+		console.error(`No seed card named: ${missing.join("; ")}`);
+		process.exit(2);
+	}
+	return ids;
+}
+
+const traceFile = arg("trace");
+const trace: string[] = [];
+const textOf = (content: unknown): string => typeof content === "string"
+	? content
+	: Array.isArray(content)
+		? content.map((b: any) => b?.type === "text" ? b.text
+			: b?.type === "thinking" ? `[thinking] ${b.thinking ?? ""}`
+				: b?.type === "toolCall" ? `[call ${b.name}] ${JSON.stringify(b.arguments)}`
+					: `[${b?.type}]`).join("\n")
+		: JSON.stringify(content);
+
+function traced<E extends { streamFn: (...a: any[]) => any } | undefined>(engine: E): E {
+	if (!engine || !traceFile) return engine;
+	return {
+		...engine,
+		streamFn: (model: unknown, context: any, options: unknown) => {
+			const messages: any[] = context?.messages ?? [];
+			const firstUser = messages.find((m) => m.role === "user");
+			const seed = /SEED\n {2}\S+ \| ([^\n]+)/.exec(textOf(firstUser?.content))?.[1] ?? "?";
+			// What reached the model since its last answer: tool results.
+			const tail: string[] = [];
+			for (let i = messages.length - 1; i >= 0 && messages[i].role !== "assistant"; i--) {
+				if (messages[i].role === "toolResult") tail.unshift(`  <- ${messages[i].toolName}: ${textOf(messages[i].content)}`);
+			}
+			const stream = engine.streamFn(model, context, options);
+			void stream.result().then((msg: any) => {
+				trace.push(`### ${seed} (call ${messages.filter((m) => m.role === "assistant").length + 1})`, "", ...tail, "", textOf(msg?.content), "");
+			}, () => undefined);
+			return stream;
+		},
+	} as E;
+}
+
 const connectStore = memoryConnectStore({
 	rejections: stores.connectStore.readRejections(),
 	touches: stores.connectStore.readTouches(),
@@ -104,7 +161,7 @@ const result = await runScout({
 	graphStore: stores.graphStore,
 	connectStore,
 	practiceTargets: () => practiceTargetsFrom(stores.chatStore),
-	engineFor: () => resolveEngine("scout"),
+	engineFor: () => traced(resolveEngine("scout")),
 	...(rngSeed ? { rng: mulberry32(Number(rngSeed)) } : {}),
 	onStep: (u, model) => {
 		usage.calls++;
@@ -122,7 +179,7 @@ const result = await runScout({
 	},
 }, {
 	chatId: "dry_run",
-	scope: { seedIds: idsFromSource(arg("seed-source")), targetIds: idsFromSource(arg("target-source")) },
+	scope: { seedIds: seedIdsFor(idsFromSource(arg("seed-source"))), targetIds: idsFromSource(arg("target-source")) },
 	bufferTarget: count,
 	maxSeeds,
 });
@@ -138,12 +195,20 @@ const out: string[] = [
 		(usage.cost > 0 ? `, about $${usage.cost.toFixed(2)}` : "") + ".",
 	"",
 ];
+const card = (id: string) => `${byId.get(id)?.name} (${clusterName(id)}): ${byId.get(id)?.statement}`;
 result.found.forEach((c, i) => {
-	const [a, b] = c.endpointIds;
-	out.push(`## ${i + 1}. ${kindLabel[c.kind]}: ${byId.get(a)?.name} <-> ${byId.get(b)?.name}`);
+	const name = (id: string) => byId.get(id)?.name ?? id;
+	const title = c.conclusionId === null
+		? `${c.cardIds.map(name).join(" <-> ")}`
+		: `${[...c.premiseIds.map(name), ...(c.newPropositions.length > 0 ? ["new fact"] : [])].join(" + ")} -> ${name(c.conclusionId)}`;
+	out.push(`## ${i + 1}. ${kindLabel[c.kind]}: ${title}`);
 	out.push("");
-	out.push(`- **Seed:** ${byId.get(a)?.name} (${clusterName(a)}): ${byId.get(a)?.statement}`);
-	out.push(`- **Other:** ${byId.get(b)?.name} (${clusterName(b)}): ${byId.get(b)?.statement}`);
+	if (c.conclusionId === null) {
+		for (const id of c.cardIds) out.push(`- **${id === c.seedId ? "Seed" : "Other"}:** ${card(id)}`);
+	} else {
+		for (const id of c.premiseIds) out.push(`- **Premise${id === c.seedId ? " (seed)" : ""}:** ${card(id)}`);
+		out.push(`- **Conclusion${c.conclusionId === c.seedId ? " (seed)" : ""}:** ${card(c.conclusionId)}`);
+	}
 	for (const p of c.newPropositions) out.push(`- **New:** ${p.name}: ${p.statement}`);
 	out.push(`- **Sketch:**`);
 	c.sketch.forEach((s, j) => out.push(`  ${j + 1}. ${s}`));
@@ -154,5 +219,6 @@ out.push("## Seeds tried", "", ...seedLog, "");
 const report = out.join("\n");
 const outFile = arg("out");
 if (outFile) fs.writeFileSync(outFile, report);
+if (traceFile) fs.writeFileSync(traceFile, `# Scout trace\n\n${trace.join("\n")}\n`);
 console.log(report);
 process.exit(0);
