@@ -15,7 +15,7 @@ import { describe, it } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MessageResponse, streamdownRemend } from "../components/ai-elements/message.tsx";
 import { MermaidError } from "../components/mermaid-error.tsx";
-import { transformMathDelimiters, healOverescapedCommands } from "../src/core/math-delims.ts";
+import { transformMathDelimiters, healOverescapedCommands, requoteQuotedDisplayMath } from "../src/core/math-delims.ts";
 
 /** Render through MessageResponse in static mode (no streaming/remend artifacts). */
 function render(md: string): string {
@@ -591,5 +591,67 @@ describe("render — a gap written as underscores", () => {
 		const html = live("a `x\n___ y` b");
 		assert.ok(html.includes("___ y"), html);
 		assert.ok(!html.includes("\\_"), "no escape shows in the code span");
+	});
+});
+
+// ─── callout display math (owner, 2026-12-02) ──────────────────────────────
+
+describe("display math inside a callout keeps its quote", () => {
+	// The System Design chat's message, byte for byte: only the opening $$
+	// carries the quote prefix.
+	const broken = [
+		"> [!IMPORTANT]",
+		"> $$",
+		"\\text{concurrency} = \\text{throughput} \\times \\text{duration}",
+		"$$",
+		"> Memory limits **how many requests can be in progress at once**. To get requests per second, divide by **how long each one stays**.",
+		"",
+		"This matters a great deal.",
+	].join("\n");
+
+	it("re-quotes the formula and its closing $$, leaving every other line alone", () => {
+		assert.equal(requoteQuotedDisplayMath(broken), [
+			"> [!IMPORTANT]",
+			"> $$",
+			"> \\text{concurrency} = \\text{throughput} \\times \\text{duration}",
+			"> $$",
+			"> Memory limits **how many requests can be in progress at once**. To get requests per second, divide by **how long each one stays**.",
+			"",
+			"This matters a great deal.",
+		].join("\n"));
+	});
+
+	it("renders one callout holding the display formula and the bold sentence as prose", () => {
+		const html = render(broken);
+		assert.equal((html.match(/katex-display/g) ?? []).length, 1, "exactly one display formula");
+		assert.ok(!html.includes("katex-error"), "no KaTeX parse errors");
+		assert.match(html, /<strong[^>]*>how many requests can be in progress at once<\/strong>/, "the sentence is prose, not TeX");
+		assert.ok(!html.includes("Memorylimits"), "no sentence typeset as math");
+		assert.ok(!/<p[^>]*>\\text\{concurrency\}/.test(html), "the formula never leaks out as a raw paragraph");
+		const callout = html.slice(html.indexOf('data-testid="md-callout"'), html.indexOf("This matters a great deal."));
+		assert.ok(callout.includes('data-alert-kind="important"'), "the IMPORTANT callout renders");
+		assert.ok(callout.includes("katex-display") && callout.includes("how many requests"), "formula and sentence stay inside the callout");
+	});
+
+	it("leaves well-formed callout math byte-identical, and never reads a quoted closer as an opener", () => {
+		// The biochemistry chat's well-formed block, closer followed by prose.
+		const ok = "the **complete initial state**:\n>\n> $$\n> \\text{net change}=\\text{after}-\\text{before}.\n> $$\n\nLooking at how it folds is useful.";
+		assert.equal(requoteQuotedDisplayMath(ok), ok);
+		const plain = "$$\nx^2\n$$\n> a quote\n\n$$\ny\n$$";
+		assert.equal(requoteQuotedDisplayMath(plain), plain, "unquoted display math is untouched");
+	});
+
+	it("keeps the opener's own prefix for nested quotes", () => {
+		assert.equal(requoteQuotedDisplayMath("> > $$\nx^2\n$$\n> > after"), "> > $$\n> > x^2\n> > $$\n> > after");
+	});
+
+	it("never touches fenced code that shows the broken pattern", () => {
+		const fenced = "```markdown\n> $$\nx^2\n$$\n```\n\n~~~\n> $$\ny\n~~~";
+		assert.equal(requoteQuotedDisplayMath(fenced), fenced);
+	});
+
+	it("mid-stream (no closer yet) quotes what has arrived; a blank line ends the block", () => {
+		assert.equal(requoteQuotedDisplayMath("> $$\n\\frac{a}{b}"), "> $$\n> \\frac{a}{b}");
+		assert.equal(requoteQuotedDisplayMath("> $$\nx\n\nafter"), "> $$\n> x\n\nafter");
 	});
 });
