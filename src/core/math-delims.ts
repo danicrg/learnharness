@@ -34,9 +34,62 @@ function replaceEscapedDollars(content: string): string {
 	return out;
 }
 
+const QUOTED_MATH_OPEN = /^((?:[ \t]{0,3}>[ \t]?)+)\$\$[ \t]*$/;
+const FENCE = /^(?:[ \t]{0,3}>[ \t]?)*[ \t]{0,3}(`{3,}|~{3,})/;
+
+/** Models write a callout's display math with the quote prefix on the
+ * opening `$$` only (owner, 2026-12-02):
+ *
+ *     > $$
+ *     \text{a} = \text{b}
+ *     $$
+ *     > The sentence after.
+ *
+ * CommonMark is right to end the quote at the first unquoted line (math,
+ * like a code fence, has no lazy continuation), so the formula falls out as
+ * prose and the stray `$$` swallows the sentence after it as TeX. Restore
+ * the opener's prefix on each unquoted line up to and including the closing
+ * `$$`. Display only: lines that already carry the prefix, fenced code, and
+ * a `$$` that closes a block are never touched; the block also ends at a
+ * blank line or the end of the text (mid-stream). */
+export function requoteQuotedDisplayMath(markdown: string): string {
+	if (!markdown.includes("$$") || !markdown.includes(">")) return markdown;
+	const lines = markdown.split("\n");
+	let fence: string | undefined;
+	let prefix: string | undefined;
+	let changed = false;
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i]!;
+		if (prefix !== undefined) {
+			if (/^[ \t]*$/.test(line)) { prefix = undefined; continue; }
+			const quoted = line.trimStart().startsWith(">");
+			const body = quoted ? line.replace(/^(?:[ \t]{0,3}>[ \t]?)+/, "") : line;
+			if (!quoted) { lines[i] = prefix + line; changed = true; }
+			if (/^[ \t]*\$\$[ \t]*$/.test(body)) prefix = undefined;
+			continue;
+		}
+		const marker = FENCE.exec(line)?.[1];
+		if (marker) {
+			if (fence === undefined) fence = marker;
+			else if (marker[0] === fence[0] && marker.length >= fence.length) fence = undefined;
+			continue;
+		}
+		if (fence !== undefined) continue;
+		const open = QUOTED_MATH_OPEN.exec(line);
+		if (open) prefix = open[1]!.endsWith(" ") || open[1]!.endsWith("\t") ? open[1]! : open[1]! + " ";
+		else if (/^[ \t]*(?:>[ \t]?)*[ \t]*\$\$[ \t]*$/.test(line)) {
+			// An unquoted (or already well-formed) display block: skip to its
+			// close so a quoted closer is never read as an opener.
+			for (i++; i < lines.length && !/^(?:[ \t]*>[ \t]?)*[ \t]*\$\$[ \t]*$/.test(lines[i]!); i++);
+		}
+	}
+	return changed ? lines.join("\n") : markdown;
+}
+
 /** Read old \(...\)/\[...\] syntax without touching literal content or
  * reparsing native math as Markdown. Dollar authoring remains native. */
 export function transformMathDelimiters(markdown: string): string {
+	markdown = requoteQuotedDisplayMath(markdown);
 	let offset = 0;
 	return readContentSpans(markdown).map(span => {
 		const start = offset; offset += span.raw.length;
