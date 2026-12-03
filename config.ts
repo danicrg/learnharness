@@ -55,6 +55,10 @@ export type ModelRole =
 	| "visualMaker"
 	| "pdfReader"
 	| "extractor"
+	// The notes front door's extractor + connector (owner, 2026-11-24): its
+	// own role so notes import runs on the strong slot while session
+	// extraction stays cheap. No per-role override (not a background role).
+	| "notesExtractor"
 	| "auditor"
 	| "sideQuestion";
 

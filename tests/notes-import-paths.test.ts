@@ -31,7 +31,8 @@ function fauxStages(beforeCall?: () => void | Promise<void>) {
 		const faux = createFauxCore({});
 		faux.setResponses([async () => {
 			await beforeCall?.();
-			return fauxAssistantMessage([role === "extractor"
+			// Notes import resolves the notesExtractor role (strong slot, owner 2026-11-24).
+			return fauxAssistantMessage([role === "extractor" || role === "notesExtractor"
 				? fauxToolCall("submit_findings", { propositions: [], chains: [] })
 				: fauxToolCall("submit_review", { links: [] })], { stopReason: "toolUse" });
 		}]);

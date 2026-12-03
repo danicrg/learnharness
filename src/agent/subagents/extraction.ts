@@ -438,9 +438,20 @@ propositions list alone. Include every field even when empty — "chains": [] wh
 arguments. The tool's field descriptions carry the details.`,
 } as const;
 
-function composeExtractionInstructions(preamble: string, goal: string, selection: string): string {
-	return `${preamble}\n\n${goal}\n${EXTRACTION_CORE.entailment}\n\n${EXTRACTION_CORE.knowledge}\n\n${selection} ${EXTRACTION_CORE.standalone}\n\n${EXTRACTION_CORE.continuation}\n\n${EXTRACTION_CORE.related}\n\n${EXTRACTION_CORE.submission}`;
+function composeExtractionInstructions(preamble: string, goal: string, selection: string, related: string = EXTRACTION_CORE.related): string {
+	return `${preamble}\n\n${goal}\n${EXTRACTION_CORE.entailment}\n\n${EXTRACTION_CORE.knowledge}\n\n${selection} ${EXTRACTION_CORE.standalone}\n\n${EXTRACTION_CORE.continuation}\n\n${related}\n\n${EXTRACTION_CORE.submission}`;
 }
+
+/** The notes front door's cross-source rule (owner, 2026-11-24): notes state
+ *  ideas without arguing them, so the rule asks for chains from related ideas
+ *  a new idea rests on instead of reading as a ban. Sessions keep
+ *  EXTRACTION_CORE.related. */
+export const NOTES_RELATED = `When the prompt carries RELATED IDEAS FROM OTHER SOURCES, those are established ideas from elsewhere in
+the graph. When a new idea from this stretch rests on one of them (it is explained by it, applies it,
+or is a special case of it), chain from it by id as a premise; a related idea may also be a conclusion
+when this stretch's ideas derive it. The bar is the same as for every chain: entailment, not a shared
+topic. An idea this stretch itself teaches still enters as a NEW idea with its own statement, even when
+a related idea already covers it; never put a related id in its place.`;
 
 // Each front door owns its goal and selection wording independently of the
 // shared contracts: notes need not be a complete, argument-driven lesson.
@@ -460,12 +471,14 @@ export const NOTES_EXTRACTOR_INSTRUCTIONS = composeExtractionInstructions(
 definitions, formulas, facts, arguments, or outlines without forming a complete lesson. Report the
 substantive ideas and the reasoning the notes support. A useful representation of this material is
 the deliverable, not a reconstruction of the subject from its foundations.`,
-	`Keep the meaningful definitions, formulas, claims, and explanations, including ideas that have no
-derivation. Use chains for reasoning the notes give, including direct inferences from their stated
-relationships. A sketch need not spell out every intermediate step, but a topic outline or component
-dependency alone is not a derivation. Where the notes just state an idea, record it as a proposition
-rather than constructing an argument for it. Select enough detail to preserve the knowledge, without
-expanding the note into a full treatment of the subject.`,
+	`Keep the meaningful definitions, formulas, claims, and explanations. Then connect them: whenever an
+idea is defined by, explained by, or follows from more basic ideas (ones in these notes, THE GRAPH SO
+FAR, or RELATED IDEAS FROM OTHER SOURCES), submit a chain from those ideas to it, even when the notes
+leave the step implicit. A sketch need not spell out every intermediate step, but a topic outline or
+component dependency alone is not a derivation. An idea nothing supports still enters as a bare
+proposition. Select enough detail to preserve the knowledge, without expanding the note into a full
+treatment of the subject.`,
+	NOTES_RELATED,
 );
 
 // ── the same-source digest (owner, 2026-09-30 evening) ──
@@ -586,6 +599,130 @@ function runNotesExtractor(
 		neverSubmitted: "the extractor never submitted findings",
 		prepareArguments: healStringifiedArrays,
 	}).then(asSessionFindings);
+}
+
+// ─── the connector (notes only, owner 2026-11-24) ─────────────────────────
+//
+// One extra turn after the notes extractor submits: per-idea search over
+// OTHER sources (the auditor's own candidate search, top CONNECTOR_TOP_K
+// per new idea) puts the right established ideas in front of the model,
+// which then adds the chains the extractor missed. Chains only: it never
+// creates ideas. Usage bills to the extractor stage; a failed call keeps
+// the extractor's findings (soft failure).
+export const CONNECTOR_TOP_K = 5;
+
+const connectorSchema = Type.Object({
+	chains: Type.Array(chainSchema, {
+		description:
+			"Only the chains missing from CHAINS ALREADY SUBMITTED. Every id is a p-id from NEW IDEAS or an n-id shown in the prompt, verbatim. Pass [] when nothing is missing; never omit the field.",
+	}),
+});
+type ConnectorSubmit = Static<typeof connectorSchema>;
+
+export const CONNECTOR_INSTRUCTIONS = `You are the connecting stage of a learning application's knowledge graph. The extraction stage has just
+read a stretch of the author's notes and submitted NEW IDEAS (local ids p1, p2, ...) and a few chains. Your
+only job is to add the chains it missed.
+
+A chain is premises that JOINTLY entail a conclusion: the conclusion is defined by, explained by, or follows
+from its premises. Direction is upward: premises are more basic than the conclusion. An example never entails
+its general concept, and a category never entails its members; neither is a chain.
+
+For each new idea, ask which more basic ideas explain it: other new ideas, ideas in THE GRAPH SO FAR, or the
+EXISTING IDEAS listed under it (established ideas from the learner's other sources, found by searching for
+that idea). When an existing idea explains a new one, use its id as a premise. Also add a chain where new
+ideas jointly explain an existing idea. A shared topic is not a connection, and an idea nothing explains
+stays unconnected.
+
+Do not repeat CHAINS ALREADY SUBMITTED. Do not create ideas: every id must be a p-id from NEW IDEAS or an
+n-id shown in the prompt, verbatim. SUBMIT with one submit_chains call; pass "chains": [] when nothing is
+missing.`;
+
+/** The connector's prompt: the stretch for context, the same-source
+ *  digest, every new idea with its own per-idea existing matches, and the
+ *  chains already submitted. Returns the prompt and the ids it shows. */
+export function connectorPrompt(
+	graph: DerivedGraph,
+	sourceId: string,
+	view: string,
+	findings: NotesFindings,
+	topK = CONNECTOR_TOP_K,
+): { prompt: string; shownIds: Set<string> } {
+	const others = graph.nodes.filter((n) => !n.provenance.some((pt) => pt.chatId === sourceId));
+	const search = others.length > 0 ? createPropositionCandidateSearch(others) : undefined;
+	const shownIds = new Set<string>();
+	const lines: string[] = ["NEW IDEAS (submitted by the extraction stage), each with EXISTING IDEAS found for it:"];
+	for (const p of findings.propositions) {
+		lines.push(`  ${p.id} | ${p.name} | ${p.statement.replace(/\s+/g, " ")}`);
+		const hits = search ? search({ id: p.id, name: p.name, statement: p.statement, aliases: p.aliases ?? [] }).slice(0, topK) : [];
+		if (hits.length > 0) {
+			lines.push("    EXISTING IDEAS:");
+			for (const { node } of hits) {
+				shownIds.add(node.id);
+				lines.push(`      ${node.id} | ${node.name} | ${node.statement.replace(/\s+/g, " ")}`);
+			}
+		}
+	}
+	const nameOf = new Map<string, string>([
+		...graph.nodes.map((n) => [n.id, n.name] as [string, string]),
+		...findings.propositions.map((p) => [p.id, p.name] as [string, string]),
+	]);
+	lines.push("CHAINS ALREADY SUBMITTED:");
+	if (findings.chains.length === 0) lines.push("  (none)");
+	for (const c of findings.chains) {
+		lines.push(`  [${c.premises.join(" + ")} => ${c.conclusion}]  ${c.premises.map((id) => nameOf.get(id) ?? id).join(" + ")} => ${nameOf.get(c.conclusion) ?? c.conclusion}`);
+	}
+	const digest = sourceDigest(graph, sourceId);
+	return { prompt: [view, digest, lines.join("\n")].filter((part) => part !== "").join("\n\n"), shownIds };
+}
+
+const chainKeyOf = (c: { premises: string[]; conclusion: string }) => `${[...c.premises].sort().join("+")}=>${c.conclusion}`;
+
+function runConnector(
+	engine: PiEngine | undefined,
+	sourceId: string,
+	prompt: string,
+	findings: NotesFindings,
+	existingIds: ReadonlySet<string>,
+	signal: AbortSignal | undefined,
+	onStep: (usage: Usage, model: string, step: number, finishReason: string, tools: string) => void,
+): Promise<Array<{ premises: string[]; conclusion: string }>> {
+	const local = new Set(findings.propositions.map((p) => p.id));
+	return runSubmitAgent<ConnectorSubmit>({
+		role: "extractor",
+		chatId: sourceId,
+		toolName: "submit_chains",
+		toolDescription: "Submit ONLY the missing chains.",
+		parameters: connectorSchema,
+		fill: (raw) => raw,
+		validate: (value) => {
+			for (const chain of value.chains) {
+				if (chain.premises.length === 0) return "chains: premises must name at least one id.";
+				const unknown = [...chain.premises, chain.conclusion].find((id) => !local.has(id) && !existingIds.has(id));
+				if (unknown !== undefined) return `chains: "${unknown}" is neither a NEW IDEAS p-id nor an existing idea id shown in the prompt.`;
+				if (chain.premises.includes(chain.conclusion)) return "chains: a conclusion cannot be its own premise.";
+			}
+			return null;
+		},
+		systemPrompt: CONNECTOR_INSTRUCTIONS,
+		prompt,
+		engine,
+		signal,
+		onStep,
+		neverSubmitted: "the connector never submitted chains",
+		prepareArguments: healStringifiedArrays,
+	}).then((value) => value.chains);
+}
+
+/** Append the connector's chains, dropping any the findings already hold. */
+export function withConnectorChains(findings: NotesFindings, extra: Array<{ premises: string[]; conclusion: string }>): NotesFindings {
+	const seen = new Set(findings.chains.map(chainKeyOf));
+	const added = extra.filter((c) => {
+		const k = chainKeyOf(c);
+		if (seen.has(k)) return false;
+		seen.add(k);
+		return true;
+	});
+	return { ...findings, chains: [...findings.chains, ...added] };
 }
 
 // ─── the auditor ───────────────────────────────────────────────────────────
@@ -879,6 +1016,10 @@ export interface ExtractionPipelineDeps extends GraphDeps, ExtractionModels {
 	/** Optional async preflight hook (e.g., refreshing subscription model
 	 *  catalogs) run before readiness validation. */
 	prepareStages?: () => Promise<void> | undefined;
+	/** The notes connector pass (owner, 2026-11-24): ON unless false. Only
+	 *  tests of chunking and abort mechanics, which script exactly one
+	 *  extractor call per chunk, turn it off. */
+	connector?: boolean;
 }
 
 export type StartChatExtractionResult =
@@ -956,9 +1097,9 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 	 *  found unset (test values count as configured — they ARE engines),
 	 *  and whether a configured stage's provider key is gone (provider-key
 	 *  interlude, 2026-09-25) — both refuse BEFORE any batch runs. */
-	function refuseIfStagesUnready(): void {
+	function refuseIfStagesUnready(extractorRole: "extractor" | "notesExtractor"): void {
 		const roles: readonly [ModelRole, PiEngine | undefined][] = [
-			["extractor", deps.extractor],
+			[extractorRole, deps.extractor],
 			["auditor", deps.auditor],
 		];
 		if (deps.stageProvider) {
@@ -1427,7 +1568,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 				covered = coverageOf(record.messages, graphStore.readCoverage(), chatId);
 				if (covered.uncovered.length === 0) return { status: "nothing_uncovered" };
 			}
-			refuseIfStagesUnready();
+			refuseIfStagesUnready("extractor");
 			const failedOutputCalls = failedOutputCallIds(record.messages);
 			const chunkTokens = deps.getChunkTokens?.() ?? FACTORY_SETTINGS.graph.extractionChunkTokens;
 			const batches = batchRuns(covered.slots, covered.uncovered, chunkTokens);
@@ -1536,7 +1677,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 		);
 		const t0 = performance.now();
 		const findings = await runNotesExtractor(
-			stageEngine("extractor", deps.extractor),
+			stageEngine("notesExtractor", deps.extractor),
 			input.id,
 			prompt,
 			new Set(graph.nodes.map((n) => n.id)),
@@ -1547,7 +1688,35 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			},
 		);
 		console.info(`[extraction ${jobKey}] notes extractor done in ${Math.round(performance.now() - t0)}ms`);
-		return findings;
+		if (deps.connector === false || findings.propositions.length === 0) return findings;
+		// The connector (owner, 2026-11-24): per-idea search, chains-only turn.
+		// Soft failure: a failed call keeps the extractor's findings.
+		const t1 = performance.now();
+		try {
+			const { prompt: connectPrompt, shownIds } = connectorPrompt(graph, input.id, view, findings);
+			const digestIds = graph.nodes.filter((n) => n.provenance.some((pt) => pt.chatId === input.id)).map((n) => n.id);
+			const extra = await runConnector(
+				stageEngine("notesExtractor", deps.extractor),
+				input.id,
+				connectPrompt,
+				findings,
+				new Set([...shownIds, ...digestIds]),
+				signal,
+				(usage, model, step, finishReason, tools) => {
+					recordStep(jobKey, "extractor", callUsage(usage), model);
+					console.info(`[extraction] connector step ${step}: ${finishReason}, tools: ${tools}`);
+				},
+			);
+			const connected = withConnectorChains(findings, extra);
+			console.info(
+				`[extraction ${jobKey}] connector done in ${Math.round(performance.now() - t1)}ms: +${connected.chains.length - findings.chains.length} chains`,
+			);
+			return connected;
+		} catch (err) {
+			if (signal?.aborted) throw err;
+			console.warn(`[extraction ${jobKey}] connector failed, keeping extractor findings:`, err);
+			return findings;
+		}
 	}
 
 	// The notes auditor is the SAME identity-linker as the chat one (one
@@ -1694,7 +1863,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 				throw new NotesImportError("aborted", { nodes: 0, chains: 0 }, "Notes import cancelled before admission.");
 			}
 			// Both readiness refusals and busy refusals precede persistent writes.
-			refuseIfStagesUnready();
+			refuseIfStagesUnready("notesExtractor");
 			onAdmitted?.();
 			const importedAt = new Date().toISOString();
 			graphStore.upsertSource({ id, filePath: input.filePath, importedAt });
