@@ -11,6 +11,11 @@ import type { GraphNode, GraphChain, NotesSource, SessionCheckpoint } from "../s
 import { tinyPdf } from "./helpers/tiny-pdf.ts";
 import { MAX_IMPORT_BODY_BYTES, MAX_IMPORT_BYTES } from "../lib/notes-import-limits.ts";
 
+/** Both extractor roles (owner, 2026-11-24): sessions resolve "extractor",
+ *  notes import resolves "notesExtractor" (strong slot). Fakes answer both. */
+const isExtractorRole = (role: string) => role === "extractor" || role === "notesExtractor";
+
+
 const original = extraction.importNotes;
 after(() => { extraction.importNotes = original; });
 function request(names: string[]) {
@@ -75,11 +80,12 @@ it("real route plus in-memory ledgers and faux stages reprocess identical import
 	};
 	let calls = 0;
 	const pipeline = createExtractionPipeline({ chatStore: stores.chatStore, graphStore,
+		connector: false, // this suite counts one extractor call per import
 		engineFor: (role) => {
 			const faux = createFauxCore({});
 			faux.setResponses([() => {
-				if (role === "extractor") calls++;
-				return fauxAssistantMessage([fauxToolCall(role === "extractor" ? "submit_findings" : "submit_review", role === "extractor" ? {
+				if (isExtractorRole(role)) calls++;
+				return fauxAssistantMessage([fauxToolCall(isExtractorRole(role) ? "submit_findings" : "submit_review", isExtractorRole(role) ? {
 					propositions: [{ id: "p1", name: "Synthetic import", statement: "Explicit notes imports process the whole file.", aliases: [] }], chains: [],
 				} : { links: [] })], { stopReason: "toolUse" });
 			}]);

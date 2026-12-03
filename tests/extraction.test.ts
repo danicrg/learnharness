@@ -62,13 +62,23 @@ import {
 	NOTES_PREAMBLE,
 	EXTRACTOR_INSTRUCTIONS,
 	NOTES_EXTRACTOR_INSTRUCTIONS,
+	NOTES_RELATED,
+	CONNECTOR_INSTRUCTIONS,
+	CONNECTOR_TOP_K,
+	connectorPrompt,
+	withConnectorChains,
 } from "../src/agent/subagents/extraction.ts";
 import { getGraph, simplifyChains } from "../src/core/graph.ts";
-import { ModelsNotConfiguredError, ProviderKeyMissingError, providerKeyMissing, type ModelSlotName } from "../src/core/settings.ts";
+import { BACKGROUND_MODEL_ROLES, ModelsNotConfiguredError, ProviderKeyMissingError, providerKeyMissing, ROLE_SLOT, type ModelSlotName } from "../src/core/settings.ts";
 import { coverageOf, coverageSlots, messageViewLines } from "../src/core/coverage.ts";
 import { chatStore } from "../src/store/chats.ts";
 import { subscribe } from "../src/core/events.ts";
 import { PATHS } from "../config.ts";
+
+/** Both extractor roles (owner, 2026-11-24): sessions resolve "extractor",
+ *  notes import resolves "notesExtractor" (strong slot). Fakes answer both. */
+const isExtractorRole = (role: string) => role === "extractor" || role === "notesExtractor";
+
 
 // ─── fixtures ────────────────────────────────────────────────────────────────
 
@@ -633,7 +643,7 @@ describe("the extraction pipeline (extractor → auditor → merger)", () => {
 			// stage call in production; here, the scripted chain).
 			engineFor: (role) => {
 				consulted.push(role);
-				if (role === "extractor") return submitModel("submit_findings", FINDINGS);
+				if (isExtractorRole(role)) return submitModel("submit_findings", FINDINGS);
 				if (role === "auditor") return submitModel("submit_review", verdict);
 				return submitModel("submit_labels", { labels: [] });
 			},
@@ -711,7 +721,7 @@ describe("the extraction pipeline (extractor → auditor → merger)", () => {
 			// 2026-10-13).
 			getChunkTokens: () => 4096,
 			engineFor: (role) =>
-				role === "extractor"
+				isExtractorRole(role)
 					? fauxEngine([countingStep])
 						: submitModel("submit_review", { links: [] }),
 		});
@@ -1109,7 +1119,7 @@ describe("message anchors (session propositions carry their passage's id)", () =
 		const pipeline = createExtractionPipeline({
 			chatStore,
 			graphStore: ledgers,
-			engineFor: (role) => (role === "extractor" ? bare() : submitModel("submit_review", { links: [] })),
+			engineFor: (role) => (isExtractorRole(role) ? bare() : submitModel("submit_review", { links: [] })),
 		});
 		assert.deepEqual(await pipeline.runExtraction(chatId), { nodes: 0, chains: 0 });
 		assert.equal(ledgers.readNodes().length, 0, "nothing merged");
@@ -1397,7 +1407,7 @@ describe("the extractor redesign (owner, 2026-09-30): chains are the deliverable
 		const pipeline = createExtractionPipeline({
 			chatStore,
 			graphStore: ledgers,
-			engineFor: (role) => (role === "extractor" ? oldShape() : submitModel("submit_review", { links: [] })),
+			engineFor: (role) => (isExtractorRole(role) ? oldShape() : submitModel("submit_review", { links: [] })),
 		});
 		assert.deepEqual(await pipeline.runExtraction(chatId), { nodes: 0, chains: 0 });
 	});
@@ -1468,9 +1478,13 @@ describe("the extractor redesign (owner, 2026-09-30): chains are the deliverable
 		// goal/selection wording independently of those contracts.
 		assert.ok(EXTRACTOR_INSTRUCTIONS.startsWith(SESSION_PREAMBLE));
 		assert.ok(NOTES_EXTRACTOR_INSTRUCTIONS.startsWith(NOTES_PREAMBLE));
-		for (const prompt of [EXTRACTOR_INSTRUCTIONS, NOTES_EXTRACTOR_INSTRUCTIONS]) {
-			for (const section of Object.values(EXTRACTION_CORE)) assert.ok(prompt.includes(section));
+		for (const section of Object.values(EXTRACTION_CORE)) assert.ok(EXTRACTOR_INSTRUCTIONS.includes(section));
+		// The notes door swaps the cross-source rule for NOTES_RELATED (owner,
+		// 2026-11-24) and keeps every other shared contract.
+		for (const [name, section] of Object.entries(EXTRACTION_CORE)) {
+			assert.equal(NOTES_EXTRACTOR_INSTRUCTIONS.includes(section), name !== "related", name);
 		}
+		assert.ok(NOTES_EXTRACTOR_INSTRUCTIONS.includes(NOTES_RELATED));
 		assert.match(EXTRACTOR_INSTRUCTIONS, /THE GOAL: uncover the source's CORE IDEAS/);
 		assert.match(EXTRACTOR_INSTRUCTIONS, /everything derives from the foundations/);
 		assert.match(EXTRACTOR_INSTRUCTIONS, /what a reference on it would teach/);
@@ -1515,7 +1529,16 @@ describe("the extractor redesign (owner, 2026-09-30): chains are the deliverable
 	it("the notes framing records knowledge without requiring a foundational reconstruction", () => {
 		const notes = NOTES_EXTRACTOR_INSTRUCTIONS.replace(/\s+/g, " ");
 		assert.ok(notes.includes("THE GOAL: bring the knowledge in these notes into the learner’s knowledge graph. Notes may contain definitions, formulas, facts, arguments, or outlines without forming a complete lesson. Report the substantive ideas and the reasoning the notes support. A useful representation of this material is the deliverable, not a reconstruction of the subject from its foundations."));
-		assert.ok(notes.includes("Keep the meaningful definitions, formulas, claims, and explanations, including ideas that have no derivation. Use chains for reasoning the notes give, including direct inferences from their stated relationships. A sketch need not spell out every intermediate step, but a topic outline or component dependency alone is not a derivation. Where the notes just state an idea, record it as a proposition rather than constructing an argument for it. Select enough detail to preserve the knowledge, without expanding the note into a full treatment of the subject."));
+		// Re-pinned 2026-11-24 (owner-approved): notes ask for chains from the
+		// more basic ideas an idea rests on, including implicit steps.
+		assert.ok(notes.includes("Keep the meaningful definitions, formulas, claims, and explanations. Then connect them: whenever an idea is defined by, explained by, or follows from more basic ideas (ones in these notes, THE GRAPH SO FAR, or RELATED IDEAS FROM OTHER SOURCES), submit a chain from those ideas to it, even when the notes leave the step implicit. A sketch need not spell out every intermediate step, but a topic outline or component dependency alone is not a derivation. An idea nothing supports still enters as a bare proposition. Select enough detail to preserve the knowledge, without expanding the note into a full treatment of the subject."));
+		assert.doesNotMatch(notes, /record it as a proposition rather than constructing an argument/);
+		const related = NOTES_RELATED.replace(/\s+/g, " ");
+		assert.match(related, /rests on one of them \(it is explained by it, applies it, or is a special case of it\), chain from it by id as a premise/);
+		assert.match(related, /entailment, not a shared topic/);
+		assert.match(related, /still enters as a NEW idea with its own statement/);
+		assert.match(related, /never put a related id in its place/);
+		assert.doesNotMatch(related, /invokes without stating it/);
 		assert.doesNotMatch(notes, /source teaches by arguing|everything derives from the foundations|An idea earns its place only|what a reference on it would teach/);
 		assert.match(notes, /Each chain is premises that JOINTLY entail a conclusion/);
 		assert.match(notes, /"chains": \[\] when the source makes no arguments/);
@@ -1651,10 +1674,11 @@ describe("the notes front door (importNotes — format-agnostic)", () => {
 			chatStore,
 			graphStore: ledgers,
 			engineFor: (role) =>
-				role === "extractor"
+				isExtractorRole(role)
 					? extractorStep()
 						: submitModel("submit_review", { links: [] }),
 			getChunkTokens: () => 20, // 80 chars/line-groups → several chunks
+			connector: false, // one scripted extractor call per chunk
 		});
 		const stats = await pipeline.importNotes({ filePath: "/vault/big.md", text });
 
@@ -1690,7 +1714,7 @@ describe("the notes front door (importNotes — format-agnostic)", () => {
 		const pipeline = createExtractionPipeline({
 			chatStore,
 			graphStore: ledgers,
-			engineFor: (role) => (role === "extractor" ? noEdges() : submitModel("submit_review", { links: [] })),
+			engineFor: (role) => (isExtractorRole(role) ? noEdges() : submitModel("submit_review", { links: [] })),
 		});
 		// Isolated job failure (per-chunk jobs, owner 2026-09-28): the run
 		// resolves zeros — no throw — and still nothing merged.
@@ -2033,7 +2057,7 @@ describe("per-chunk parallel jobs (owner, 2026-09-28)", () => {
 			chatStore,
 			graphStore: ledgers,
 			engineFor: (role) =>
-				role === "extractor" ? fauxEngine([abortingStep]) : submitModel("submit_review", { links: [] }),
+				isExtractorRole(role) ? fauxEngine([abortingStep]) : submitModel("submit_review", { links: [] }),
 			getChunkTokens: () => 20,
 		});
 		const runPromise = pipeline.importNotes({ filePath: "/vault/parallel.md", text: wideText() });
@@ -2091,7 +2115,7 @@ describe("per-chunk parallel jobs (owner, 2026-09-28)", () => {
 			chatStore,
 			graphStore: ledgers,
 			engineFor: (role) =>
-				role === "extractor" ? fauxEngine([slowExtract]) : fauxEngine([slowAudit]),
+				isExtractorRole(role) ? fauxEngine([slowExtract]) : fauxEngine([slowAudit]),
 			getChunkTokens: () => 20,
 		});
 		const stats = await pipeline.importNotes({ filePath: "/vault/parallel-2.md", text: wideText() });
@@ -2163,9 +2187,13 @@ describe("digest-aware serialized extraction (the extractor is the assembler)", 
 		assert.match(EXTRACTION_CORE.related, /only for an idea\s+this stretch invokes without stating it/);
 		assert.match(EXTRACTOR_INSTRUCTIONS, /THE GOAL: uncover the source's CORE IDEAS and show how everything derives from the foundations/);
 		assert.match(EXTRACTOR_INSTRUCTIONS, /examples,\s+notation glosses, and restatements that no argument needs are not core ideas/);
-		for (const prompt of [EXTRACTOR_INSTRUCTIONS, NOTES_EXTRACTOR_INSTRUCTIONS]) {
-			for (const section of Object.values(EXTRACTION_CORE)) assert.ok(prompt.includes(section));
+		for (const section of Object.values(EXTRACTION_CORE)) assert.ok(EXTRACTOR_INSTRUCTIONS.includes(section));
+		// The notes door swaps the cross-source rule for NOTES_RELATED (owner,
+		// 2026-11-24) and keeps every other shared contract.
+		for (const [name, section] of Object.entries(EXTRACTION_CORE)) {
+			assert.equal(NOTES_EXTRACTOR_INSTRUCTIONS.includes(section), name !== "related", name);
 		}
+		assert.ok(NOTES_EXTRACTOR_INSTRUCTIONS.includes(NOTES_RELATED));
 		assert.match(SESSION_PREAMBLE, /building on everything already extracted from this source/);
 		assert.match(NOTES_PREAMBLE, /building on everything already extracted from this source/);
 	});
@@ -2673,7 +2701,7 @@ describe("notes import completion and retry reliability", () => {
 		const ledgers = memoryLedgers();
 		let calls = 0;
 		const pipeline = createExtractionPipeline({
-			chatStore, graphStore: ledgers, getChunkTokens: () => 1,
+			chatStore, graphStore: ledgers, getChunkTokens: () => 1, connector: false,
 			engineFor: (role) => role === "auditor" ? submitModel("submit_review", NOTES_VERDICT) : fauxEngine([() => {
 				calls++;
 				if (calls === 2) throw new Error("synthetic failed chunk");
@@ -2690,7 +2718,7 @@ describe("notes import completion and retry reliability", () => {
 		const ledgers = memoryLedgers();
 		let calls = 0;
 		const pipeline = createExtractionPipeline({
-			chatStore, graphStore: ledgers, getChunkTokens: () => 1,
+			chatStore, graphStore: ledgers, getChunkTokens: () => 1, connector: false,
 			engineFor: (role) => role === "auditor" ? submitModel("submit_review", NOTES_VERDICT) : submitModel("submit_findings", NOTES_FINDINGS, () => {
 				calls++;
 				if (calls === 2) abortExtraction(ledgers.readSources()[0]!.id);
@@ -2712,7 +2740,7 @@ describe("notes import completion and retry reliability", () => {
 			ledgers.appendSourceUsage(id, entry);
 		} };
 		const pipeline = createExtractionPipeline({
-			chatStore, graphStore, getChunkTokens: () => 1,
+			chatStore, graphStore, getChunkTokens: () => 1, connector: false,
 			engineFor: (role) => role === "auditor" ? submitModel("submit_review", NOTES_VERDICT) : submitModel("submit_findings", NOTES_FINDINGS, () => {
 				calls++;
 				if (calls === abortAt) {
@@ -2744,7 +2772,7 @@ describe("notes import completion and retry reliability", () => {
 			ledgers.appendSourceUsage(id, entry);
 		} };
 		const pipeline = createExtractionPipeline({
-			chatStore, graphStore, getChunkTokens: () => 1,
+			chatStore, graphStore, getChunkTokens: () => 1, connector: false,
 			engineFor: (role) => role === "auditor" ? submitModel("submit_review", NOTES_VERDICT) : submitModel("submit_findings", NOTES_FINDINGS, () => { calls++; }),
 		});
 		await assert.rejects(pipeline.importNotes({ ...input, text: "first chunk\nsecond chunk\nthird chunk" }), (error) => {
@@ -2780,7 +2808,7 @@ describe("notes import completion and retry reliability", () => {
 		const ledgers = memoryLedgers();
 		let calls = 0;
 		const pipeline = createExtractionPipeline({
-			chatStore, graphStore: ledgers, getChunkTokens: () => 1,
+			chatStore, graphStore: ledgers, getChunkTokens: () => 1, connector: false,
 			engineFor: (role) => role === "auditor" ? submitModel("submit_review", NOTES_VERDICT) : fauxEngine([() => {
 				if (++calls === 2) throw new Error("synthetic failed chunk");
 				return fauxAssistantMessage([fauxToolCall("submit_findings", { propositions: [], chains: [] })], { stopReason: "toolUse" });
@@ -3070,5 +3098,138 @@ describe("formatExtractionError, lastError lifecycle, and 200-entry LRU (#934)",
 		assert.ok(errMap.size <= 200, `error map capped at 200 (got ${errMap.size})`);
 		for (let i = 0; i < 200; i++) clearExtractionError(`lru_dummy_${i}`);
 		clearExtractionError(lastChat);
+	});
+});
+
+// ─── the notes connector pass (owner, 2026-11-24) ───────────────────────────
+
+describe("the notes connector pass (owner, 2026-11-24)", () => {
+	const node = (id: string, name: string, statement: string, chatId: string): GraphNode => ({
+		id, name, statement, aliases: [], createdAt: "2026-11-24T00:00:00.000Z", provenance: [{ chatId, messageId: "" }],
+	});
+	const systemText = (context: { messages: { role: string; content: unknown }[] }) => {
+		const system = context.messages.find((m) => m.role === "system");
+		const content = system?.content as string | { text: string }[] | undefined;
+		return typeof content === "string" ? content : (content ?? []).map((part) => part.text).join("\n");
+	};
+
+	it("the prompt lists each new idea with its own top matches from OTHER sources and the chains already submitted", () => {
+		const graph = {
+			nodes: [
+				node("n_hbond", "Hydrogen bond", "A hydrogen bond links a polar H to an electronegative atom.", "src_old"),
+				node("n_ionic", "Ionic interaction", "Opposite charges attract in an ionic interaction.", "src_old"),
+				node("n_own", "Alpha helix residue spacing", "Alpha helix hydrogen bond spacing is four residues.", "src_new"),
+				...Array.from({ length: 8 }, (_, i) => node(`n_h${i}`, `Hydrogen bond variant ${i}`, "A hydrogen bond variant.", `src_x${i}`)),
+			],
+			chains: [],
+		} as unknown as Parameters<typeof connectorPrompt>[0];
+		const findings = {
+			propositions: [
+				{ id: "p1", name: "Alpha helix", statement: "Backbone C=O and N-H form hydrogen bonds four residues apart.", aliases: [] },
+				{ id: "p2", name: "Salt bridge", statement: "Opposite charges on side chains attract.", aliases: [] },
+			],
+			chains: [{ premises: ["p2"], conclusion: "p1" }],
+		};
+		const { prompt, shownIds } = connectorPrompt(graph, "src_new", "THE VIEW", findings as never);
+		assert.ok(prompt.startsWith("THE VIEW"));
+		assert.match(prompt, /p1 \| Alpha helix \|/);
+		assert.match(prompt, /n_hbond \| Hydrogen bond \|/);
+		assert.match(prompt, /n_ionic \| Ionic interaction \|/);
+		assert.match(prompt, /CHAINS ALREADY SUBMITTED:\n {2}\[p2 => p1\] {2}Salt bridge => Alpha helix/);
+		assert.ok(!shownIds.has("n_own"), "this source's ideas are not candidates");
+		assert.ok(shownIds.has("n_hbond") && shownIds.has("n_ionic"));
+		const p1Block = prompt.split("\n  p2 |")[0]!.split("\n  p1 |")[1]!;
+		assert.equal((p1Block.match(/^ {6}n_/gm) ?? []).length, CONNECTOR_TOP_K, "top-k per idea");
+		assert.match(CONNECTOR_INSTRUCTIONS, /SUBMIT with one submit_chains call/);
+		assert.match(CONNECTOR_INSTRUCTIONS, /Do not create ideas/);
+	});
+
+	it("withConnectorChains drops chains already submitted (premise order ignored) and duplicates within its own output", () => {
+		const findings = { propositions: [], chains: [{ premises: ["p1", "n_a"], conclusion: "p2" }] };
+		const out = withConnectorChains(findings as never, [
+			{ premises: ["n_a", "p1"], conclusion: "p2" },
+			{ premises: ["n_b"], conclusion: "p1" },
+			{ premises: ["n_b"], conclusion: "p1" },
+		]);
+		assert.deepEqual(out.chains, [{ premises: ["p1", "n_a"], conclusion: "p2" }, { premises: ["n_b"], conclusion: "p1" }]);
+	});
+
+	it("a notes import runs the connector after the extractor and merges its cross-source chain; an unknown id is sent back", async () => {
+		const ledgers = memoryLedgers();
+		ledgers.appendNode(node("n_hbond", "Hydrogen bond", "A hydrogen bond links a polar H to an electronegative atom.", "old_source"));
+		const findings = {
+			propositions: [{ id: "p1", name: "Alpha helix", statement: "Backbone C=O and N-H form hydrogen bonds four residues apart.", aliases: [] }],
+			chains: [],
+		};
+		const prompts: string[] = [];
+		const extractor = fauxEngine([
+			() => fauxAssistantMessage([fauxToolCall("submit_findings", findings as unknown as ToolCall["arguments"], { id: "f" })], { stopReason: "toolUse" }),
+			(context) => {
+				prompts.push(systemText(context), capturedView(context));
+				return fauxAssistantMessage([fauxToolCall("submit_chains", { chains: [{ premises: ["n_invented"], conclusion: "p1" }] }, { id: "c1" })], { stopReason: "toolUse" });
+			},
+			() => fauxAssistantMessage([fauxToolCall("submit_chains", { chains: [{ premises: ["n_hbond"], conclusion: "p1" }] }, { id: "c2" })], { stopReason: "toolUse" }),
+		]);
+		const pipeline = createExtractionPipeline({ chatStore, graphStore: ledgers, extractor, auditor: submitModel("submit_review", NOTES_VERDICT) });
+		const stats = await pipeline.importNotes({ filePath: "helix.md", text: "The alpha helix is held by backbone hydrogen bonds." });
+		assert.deepEqual(stats, { nodes: 1, chains: 1 });
+		assert.match(prompts[0]!, /You are the connecting stage/);
+		assert.match(prompts[1]!, /NEW IDEAS[^\n]*\n {2}p1 \| Alpha helix[\s\S]*n_hbond \| Hydrogen bond/);
+		const [chain] = ledgers.readChains();
+		assert.deepEqual(chain!.premises, ["n_hbond"]);
+		const stages = ledgers.readSources()[0]!.extractions![0]!.stages;
+		assert.ok((stages.extractor?.steps?.length ?? 0) >= 3, "connector usage bills to the extractor stage");
+	});
+
+	it("a failed connector keeps the extractor's findings (soft failure)", async () => {
+		const ledgers = memoryLedgers();
+		const extractor = fauxEngine([
+			() => fauxAssistantMessage([fauxToolCall("submit_findings", NOTES_FINDINGS as unknown as ToolCall["arguments"], { id: "f" })], { stopReason: "toolUse" }),
+			() => { throw new Error("synthetic connector failure"); },
+		]);
+		const pipeline = createExtractionPipeline({ chatStore, graphStore: ledgers, extractor, auditor: submitModel("submit_review", NOTES_VERDICT) });
+		assert.deepEqual(await pipeline.importNotes({ filePath: "soft.md", text: NOTES_TEXT }), { nodes: 1, chains: 0 });
+	});
+});
+
+describe("notes extraction runs on the strong slot (owner, 2026-11-24)", () => {
+	it("notes import resolves notesExtractor (strong) for extractor and connector; sessions keep extractor (cheap)", async () => {
+		assert.equal(ROLE_SLOT.notesExtractor, "strong");
+		assert.equal(ROLE_SLOT.extractor, "cheap");
+		assert.equal(ROLE_SLOT.auditor, "cheap");
+		assert.ok(!(BACKGROUND_MODEL_ROLES as readonly string[]).includes("notesExtractor"), "no per-role override for the notes role");
+
+		const asked: string[] = [];
+		const engineFor = (role: string) => {
+			asked.push(role);
+			if (role === "auditor") return submitModel("submit_review", NOTES_VERDICT);
+			if (role === "notesExtractor" && asked.filter((r) => r === "notesExtractor").length > 2) {
+				return submitModel("submit_chains", { chains: [] });
+			}
+			return submitModel("submit_findings", isExtractorRole(role) ? NOTES_FINDINGS : FINDINGS);
+		};
+		const notes = createExtractionPipeline({ chatStore, graphStore: memoryLedgers(), engineFor: engineFor as never });
+		await notes.importNotes({ filePath: "roles.md", text: NOTES_TEXT });
+		assert.ok(asked.includes("notesExtractor"));
+		assert.ok(!asked.includes("extractor"), "the notes door never resolves the session extractor");
+
+		asked.length = 0;
+		const { chatId } = fixtureChat();
+		const sessions = createExtractionPipeline({ chatStore, graphStore: memoryLedgers(), engineFor: engineFor as never });
+		await sessions.runExtraction(chatId);
+		assert.ok(asked.includes("extractor"));
+		assert.ok(!asked.includes("notesExtractor"), "the session door never resolves the notes extractor");
+	});
+
+	it("a notes import with no strong model refuses for the strong slot", async () => {
+		const pipeline = createExtractionPipeline({
+			chatStore, graphStore: memoryLedgers(),
+			engineFor: (role) => (role === "notesExtractor" ? undefined : submitModel("submit_review", NOTES_VERDICT)),
+		});
+		await assert.rejects(pipeline.importNotes({ filePath: "nostrong.md", text: NOTES_TEXT }), (error) => {
+			assert.ok(error instanceof ModelsNotConfiguredError);
+			assert.deepEqual((error as ModelsNotConfiguredError).envelope.missing, ["strong"]);
+			return true;
+		});
 	});
 });

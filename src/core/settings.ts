@@ -332,6 +332,7 @@ export const ROLE_SLOT: Readonly<Record<ModelRole, ModelSlotName>> = {
 	researcher: "cheap",
 	demoBuilder: "cheap",
 	extractor: "cheap",
+	notesExtractor: "strong", // notes import (owner, 2026-11-24): extractor + connector
 	auditor: "cheap",
 	visualMaker: "vision",
 	pdfReader: "vision",
